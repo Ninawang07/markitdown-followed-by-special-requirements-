@@ -5,7 +5,7 @@ description: >
   架构图/流程图结构化描述。适用于企业咨询报告、投研材料等需要精细控制
   输出内容和隐私保护的转换场景。触发词：转MD脱敏、PPT转MD指定页码、
   架构图描述、流程图结构化、报告脱敏转换。
-version: 1.0.0
+version: 1.1.0
 created_at: 2026-06-08
 entry_point: scripts/wrapper.py
 github_url: https://github.com/Ninawang07/markitdown-followed-by-special-requirements-
@@ -44,6 +44,8 @@ dependencies:
 
 ## 标准工作流
 
+### PPT 处理流程
+
 ```
 Step 1: 用 python-pptx 提取指定页码的文字和表格
     ↓
@@ -54,6 +56,24 @@ Step 3: 清理PPT残留（页码、页眉、孤立标签、图示元素文本）
 Step 4: 识别架构图/流程图页，插入结构化描述
     ↓
 Step 5: 合并输出为单一MD文件
+```
+
+### PDF 处理流程
+
+```
+Step 1: 用 pdfplumber 提取页面文字、表格和 word 级别位置信息
+    ↓
+Step 2: 页面分类（封面/目录/章节标题/图示页/内容页）
+    ↓
+Step 3: 多列文本框按 x 坐标分列提取（见下方"多列文本框处理"）
+    ↓
+Step 4: 表格优先使用 extract_tables 构建 markdown 表格
+    ↓
+Step 5: 应用脱敏规则（含文档标题、页眉页脚、封面等元数据）
+    ↓
+Step 6: 对图示页插入结构化描述占位符
+    ↓
+Step 7: 合并输出为单一MD文件，检查标题是否脱敏
 ```
 
 ## 脱敏规则模板
@@ -85,8 +105,18 @@ text = text.replace('中银投', '公司')
 ```python
 import re
 
-# 年份脱敏（匹配任意20XX年）
-text = re.sub(r'20\d{2}', 'Y年', text)
+# 年份脱敏：先处理具体年份（带"年"），再处理孤立数字（表格中常见）
+text = re.sub(r'2014\s*年', 'Y年', text)
+text = re.sub(r'2015\s*年', 'Y+1年', text)
+text = re.sub(r'2013\s*年', 'Y-1年', text)
+text = re.sub(r'20(\d{2})\s*年', r'Y\1年', text)  # 通用兜底
+
+# 处理孤立的年份数字（表格中无"年"字的，如"投成年份 | 2014"）
+# 避免替换金额：前后不是数字或逗号
+text = re.sub(r'(?<![\d,])\b2014\b(?!\d|[\d,])', 'Y年', text)
+text = re.sub(r'(?<![\d,])\b2015\b(?!\d|[\d,])', 'Y+1年', text)
+text = re.sub(r'(?<![\d,])\b2016\b(?!\d|[\d,])', 'Y+2年', text)
+# ... 根据需要扩展到更多年份
 
 # 日期脱敏（月份 + 年份）
 text = re.sub(r'(\d{1,2}\s+)?(一月|二月|...|十二月)(\s+\d{4})?', '', text)
@@ -273,7 +303,9 @@ def is_diagram_page(slide):
     
     # 规则2：包含流程/架构关键词
     keywords = ['岗位设置', '部门职责', '组织架构', '流程', '职责边界',
-                '主责部门', '辅责部门', '决策机构', '执行部门']
+                '主责部门', '辅责部门', '决策机构', '执行部门',
+                '组织模式', '发展模式', '薪酬组成', '方法论',
+                '项目模块概览', '快速延揽关键人才']  # 后两项用于检测项目时间线/目标图示页
     if any(k in ' '.join(texts) for k in keywords):
         return True
     
@@ -290,9 +322,134 @@ def is_diagram_page(slide):
 ## 注意事项
 
 1. **脱敏规则需人工确认**：内置规则仅为模板，每次使用前必须根据具体项目调整公司名和机构名映射
-2. **图示描述需人工补充**：`--auto-describe` 只能识别图示页并插入占位符，具体的架构层级和流程环节需要人工根据原图补充
+2. **标题也需要脱敏**：输出MD的 `#` 标题、`##` 章节标题中如含公司名/咨询公司名，必须同步替换或删除，不能只脱敏正文
+3. **图示描述需人工补充**：`--auto-describe` 只能识别图示页并插入占位符，具体的架构层级和流程环节需要人工根据原图补充
 3. **表格错位问题**：复杂表格（尤其是合并单元格）提取后可能出现列错位，需要人工校对
 4. **沙盒权限**：如果输出目录在工作区外（如用户桌面），可能遇到写入权限问题，建议先输出到工作目录再复制
+
+## PDF 多列文本框与表格处理
+
+### 多列文本框按 x 坐标分列提取
+
+当 PDF 页面包含多个并列文本框（如三列并排的图示）时，
+`extract_text()` 会按 y 坐标交错排列各列文字，导致句子碎片化。
+应使用 `extract_words()` 获取每个词的位置，按 x 坐标分列重建：
+
+```python
+import pdfplumber
+
+def group_by_lines(ws):
+    """按 y 坐标分组为行，然后每行内按 x0 重排序确保视觉顺序"""
+    if not ws: return []
+    ws = sorted(ws, key=lambda w: (w['top'], w['x0']))
+    lines, cur, cy = [], [ws[0]], ws[0]['top']
+    for w in ws[1:]:
+        if abs(w['top'] - cy) > 8:  # 8px 容差
+            lines.append(cur)
+            cur = [w]; cy = w['top']
+        else:
+            cur.append(w)
+    if cur: lines.append(cur)
+    # ⚠️ 关键：每行内按 x0 重排序，恢复视觉从左到右的顺序
+    return [sorted(line, key=lambda w: w['x0']) for line in lines]
+
+def col_words(ws, bound1, bound2):
+    """按 x 坐标将 words 分为左/中/右三列"""
+    c1, c2, c3 = [], [], []
+    for w in ws:
+        if w['x0'] < bound1: c1.append(w)
+        elif w['x0'] < bound2: c2.append(w)
+        else: c3.append(w)
+    return c1, c2, c3
+
+# 使用示例：第3页有两个区域，每区域三列并排
+words = page.extract_words()
+# 上半部分：三大目标，x分界 ≈ 300 / 550
+goals = [w for w in words if 115 <= w['top'] < 310]
+left, mid, right = col_words(goals, 300, 550)
+
+# 对每列重建文字（第一行是标题，后续行是正文）
+for col in [left, mid, right]:
+    lines = group_by_lines(col)
+    line_texts = []
+    for lw in lines:
+        t = ''.join(w['text'] for w in lw if w['text'] not in ['◼','▪','◆','●','•']).strip()
+        if t: line_texts.append(t)
+    title = line_texts[0]
+    body = ''.join(line_texts[1:])
+    print(f"{title}：{body}")
+```
+
+**常见分界值参考**：
+- A4 竖版三列：≈ 200 / 400
+- A4 横版三列：≈ 300 / 550
+- 先打印几个 words 的 x0 值判断
+
+### group_by_lines 中按 x0 重排序
+
+**问题**：当同一行内 bullet 符号 `•` 的 y 坐标与相邻文字差 1-2px 时，
+默认排序可能把文字排在 bullet 前面，导致 bullet 检测失败。
+
+**修复**：在 `group_by_lines` 返回前，对每组内的 words 按 `x0` 再排序一次：
+```python
+return [sorted(line, key=lambda w: w['x0']) for line in lines]
+```
+
+这样确保 `texts[0]` 始终是该行最左侧的词（即 bullet），后续 `join_flowing_text` 中
+的 `texts[0].strip() == '•'` 判断才能正确触发段落分割。
+
+### 表格优先策略
+
+对于有表格的 PDF 页面，`extract_text()` 输出的文字和 `extract_tables()` 输出的表格
+会严重重复。应采用以下策略：
+
+```python
+if tables:
+    # 有表格的页面：只输出 markdown 表格，不输出原始文本
+    for tbl in tables:
+        md_table = table_to_markdown(tbl)
+        lines.append(md_table)
+else:
+    # 无表格的页面：输出清理后的文本
+    lines.append(cleaned_text)
+```
+
+表格转 markdown 示例：
+```python
+def table_to_md(table):
+    """将 pdfplumber 表格转为 markdown"""
+    rows = []
+    for row in table:
+        r = [desensitize(str(c).replace('\n', '<br>')) if c else '' for c in row]
+        rows.append(r)
+    max_cols = max(len(r) for r in rows)
+    md = []
+    for i, row in enumerate(rows):
+        row += [''] * (max_cols - len(row))
+        safe = [c.replace('|', '\\|') for c in row]
+        md.append('| ' + ' | '.join(safe) + ' |')
+        if i == 0:
+            md.append('|' + '|'.join(['---'] * max_cols) + '|')
+    return '\n'.join(md)
+```
+
+### 年份脱敏增强
+
+对于表格中孤立出现的年份数字（如"投成年份 2014"），需要单独处理：
+
+```python
+# 先处理带"年"的
+text = re.sub(r'2014\s*年', 'Y年', text)
+text = re.sub(r'2015\s*年', 'Y+1年', text)
+
+# 再处理孤立的年份数字（前后非数字/逗号，避免替换金额）
+text = re.sub(r'(?<![\d,])\b2014\b(?!\d|[\d,])', 'Y年', text)
+text = re.sub(r'(?<![\d,])\b2015\b(?!\d|[\d,])', 'Y+1年', text)
+```
+
+**封面/编制时间等元数据年份**：直接删除，不保留 Y年。Y年标记仅保留在方案设计/时间线等与项目周期相关的上下文中。例如：
+- 封面"2014年1月" → 直接删除整行，不输出"Y年"
+- 正文"2014年投成共两个项目" → 保留"Y年投成共两个项目"
 
 ## 依赖安装
 
