@@ -8,6 +8,7 @@ description: >
 version: 1.0.0
 created_at: 2026-06-08
 entry_point: scripts/wrapper.py
+github_url: https://github.com/Ninawang07/markitdown-followed-by-special-requirements-
 dependencies:
   - python-pptx
   - pdfplumber
